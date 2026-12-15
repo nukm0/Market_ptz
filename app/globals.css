@@ -487,29 +487,37 @@ html,body{touch-action:pan-x pan-y;overscroll-behavior-x:none}button,a,input,tex
 
 @media(max-width:760px){.app-shell .content>.hero{height:235px;min-height:235px;padding:22px 24px}.app-shell .content>.hero h1{font-size:25px;line-height:1.16;margin:10px 0 8px}.app-shell .content>.hero .hero-copy p{font-size:11px;line-height:1.6;max-width:240px;margin-bottom:13px}.app-shell .content>.hero .hero-button{padding:9px 12px;min-height:35px}.app-shell .content>.hero .banner-controls{left:24px;bottom:12px}.app-shell .content>.hero .hero-kicker{font-size:8px}.app-shell .content>.hero .hero-art{opacity:.6}}
 
-/* Keep home banner actions in normal flow on narrow screens. */
-.app-shell .content > .hero .hero-art { pointer-events: none; }
+/* Keep home banner actions in normal flow at every viewport size. */
+.app-shell .content > .hero {
+  height: auto;
+  min-height: 300px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 16px;
+  isolation: isolate;
+}
+.app-shell .content > .hero .hero-copy {
+  width: 100%;
+  min-width: 0;
+  z-index: 2;
+}
+.app-shell .content > .hero h1,
+.app-shell .content > .hero .hero-copy p {
+  overflow-wrap: anywhere;
+}
+.app-shell .content > .hero .hero-art { z-index: 0; pointer-events: none; }
+.app-shell .content > .hero .banner-controls {
+  position: relative;
+  left: auto;
+  bottom: auto;
+  z-index: 2;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
 @media (max-width: 760px) {
-  .app-shell .content > .hero {
-    height: auto;
-    min-height: 235px;
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 16px;
-    isolation: isolate;
-  }
-  .app-shell .content > .hero .hero-copy {
-    width: 100%;
-    min-width: 0;
-    z-index: 2;
-  }
-  .app-shell .content > .hero h1,
-  .app-shell .content > .hero .hero-copy p {
-    overflow-wrap: anywhere;
-  }
+  .app-shell .content > .hero { min-height: 235px; }
   .app-shell .content > .hero .hero-art {
-    z-index: 0;
     top: 22px;
     right: -42px;
     width: 140px;
@@ -517,12 +525,4 @@ html,body{touch-action:pan-x pan-y;overscroll-behavior-x:none}button,a,input,tex
     opacity: .25;
   }
   .app-shell .content > .hero .hero-art .float-card { display: none; }
-  .app-shell .content > .hero .banner-controls {
-    position: relative;
-    left: auto;
-    bottom: auto;
-    z-index: 2;
-    flex-wrap: wrap;
-    flex-shrink: 0;
-  }
 }
