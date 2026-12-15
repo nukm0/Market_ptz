@@ -1,3 +1,4 @@
+import {publicStorageUrl} from "../../../../lib/supabase";
 import { NextRequest, NextResponse } from "next/server";
 import { randomUUID } from "node:crypto";
 import { getVerifiedSession, supabaseConfig } from "../../../../lib/telegram-auth";
@@ -33,7 +34,7 @@ export async function POST(request: NextRequest) {
       body: binary,
     });
     if (!response.ok) return NextResponse.json({ error: "Не удалось сохранить изображение в хранилище." }, { status: 502 });
-    return NextResponse.json({ url: `${url}/storage/v1/object/public/marketplace-media/${path}` }, { headers: { "Cache-Control": "no-store" } });
+    return NextResponse.json({ url: publicStorageUrl("marketplace-media/"+path) }, { headers: { "Cache-Control": "no-store" } });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Upload failed";
     const missingConfig = message.includes("not configured") || message.includes("must be configured");

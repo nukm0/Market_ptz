@@ -167,7 +167,7 @@ export async function POST(request: NextRequest) {
       const imageUrl=String(payload.imageUrl||"").trim();
       if(imageUrl){
         const storage=supabaseConfig().url;
-        if(!imageUrl.startsWith(`${storage}/storage/v1/object/public/marketplace-media/`)) return NextResponse.json({error:"Загрузите фото через выбор файла."},{status:400});
+        if(!imageUrl.startsWith(`${storage}/storage/v1/object/public/marketplace-media/`) && !(process.env.LOCAL_STORAGE_PUBLIC_BASE && imageUrl.startsWith(process.env.LOCAL_STORAGE_PUBLIC_BASE.replace(/\/$/,"")+"/marketplace-media/"))) return NextResponse.json({error:"Загрузите фото через выбор файла."},{status:400});
       }
       if (!message) return NextResponse.json({error:"Введите текст уведомления."},{status:400});
       if (link) { try { const parsed=new URL(link); if (!['https:','http:'].includes(parsed.protocol)) throw new Error(); } catch { return NextResponse.json({error:"Ссылка должна быть полным URL http:// или https://."},{status:400}); } }

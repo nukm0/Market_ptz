@@ -3,6 +3,8 @@ import {supabaseConfig,supabaseRequest} from "./supabase";
 // Only listing uploads on our own storage host may be removed.
 export function listingPhotoPath(value:string,storageUrl:string):string|null {
  try {
+  const mediaBase=process.env.LOCAL_STORAGE_PUBLIC_BASE?.replace(/\/$/,"");
+  if(mediaBase && value.startsWith(mediaBase+"/marketplace-media/"))value=storageUrl+"/storage/v1/object/public/marketplace-media/"+value.slice((mediaBase+"/marketplace-media/").length);
   const target=new URL(value),origin=new URL(storageUrl);
   const prefix="/storage/v1/object/public/marketplace-media/";
   if(target.origin!==origin.origin||target.search||target.hash||!target.pathname.startsWith(prefix))return null;

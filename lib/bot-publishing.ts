@@ -1,3 +1,4 @@
+import {publicStorageUrl} from "./supabase";
 import {supabaseRequest,supabaseConfig,sendTelegramPost} from "./telegram-auth";
 import {APP_URL,miniAppWebUrl} from "./telegram-links";
 const categories=["Vape","Техника","Одежда","Дом и сад","Мебель","Авто","Спорт","Детское","Красота","Услуги","Другое"];
@@ -23,7 +24,7 @@ async function storePhoto(fileId:string,path:string,call:any){
  const token=process.env.TELEGRAM_BOT_TOKEN;const response=await fetch(`https://api.telegram.org/file/bot${token}/${file.file_path}`,{cache:"no-store"});if(!response.ok)throw new Error("Не удалось загрузить фото из Telegram. Попробуйте снова.");
  const bytes=await response.arrayBuffer();if(bytes.byteLength>5*1024*1024)throw new Error("Фото должно быть не больше 5 МБ.");
  const {url,key}=supabaseConfig();const upload=await fetch(`${url}/storage/v1/object/marketplace-media/${path}`,{method:"POST",headers:{apikey:key,Authorization:`Bearer ${key}`,"Content-Type":"image/jpeg","x-upsert":"true"},body:bytes});
- if(!upload.ok)throw new Error("Не удалось сохранить фото. Повторите публикацию через кнопку подтверждения.");return `${url}/storage/v1/object/public/marketplace-media/${path}`;
+ if(!upload.ok)throw new Error("Не удалось сохранить фото. Повторите публикацию через кнопку подтверждения.");return publicStorageUrl("marketplace-media/"+path);
 }
 export async function notifyPublishedListing(listing:any){
  const id=String(listing.listing_id),seller=Number(listing.seller_telegram_id);if(listing.shop_id){const shops=await supabaseRequest(`marketplace_shops?id=eq.${listing.shop_id}&select=hidden&limit=1`);if(shops?.[0]?.hidden)return;}

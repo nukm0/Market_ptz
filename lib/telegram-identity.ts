@@ -1,3 +1,4 @@
+import {publicStorageUrl} from "./supabase";
 import {supabaseConfig} from "./supabase";
 export type TelegramIdentity={id:number;username?:string;first_name?:string;last_name?:string;photo_url?:string};
 const cache=new Map<number,{until:number;promise:Promise<TelegramIdentity>}>();
@@ -24,7 +25,7 @@ async function refresh(user:TelegramIdentity){
   const bytes=await image.arrayBuffer();if(bytes.byteLength>5*1024*1024)return next;
   const {url,key}=supabaseConfig(),path="telegram-avatars/"+user.id+"/"+unique+".jpg";
   const uploaded=await fetch(url+"/storage/v1/object/marketplace-media/"+path,{method:"POST",headers:{apikey:key,Authorization:"Bearer "+key,"Content-Type":"image/jpeg","x-upsert":"true"},body:bytes,signal});
-  if(uploaded.ok)next.photo_url=url+"/storage/v1/object/public/marketplace-media/"+path;
+  if(uploaded.ok)next.photo_url=publicStorageUrl("marketplace-media/"+path);
  }catch{/* Keep the last valid avatar if Telegram or Storage is temporarily unavailable. */}
  return next;
 }

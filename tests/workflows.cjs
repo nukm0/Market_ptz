@@ -8,11 +8,11 @@ const base = path.resolve(__dirname,'..');
 const links = { APP_URL:'https://market-ptz.vercel.app',BOT_USERNAME:'baraxolka_ptzbot',GROUP_URL:'https://t.me/marketplace_Support_info',miniAppWebUrl:(kind='page',id='home')=>`https://market-ptz.vercel.app/?${kind}=${id}`,telegramMiniAppLink:(kind='page',id='home')=>`https://t.me/baraxolka_ptzbot?startapp=${kind}_${id}`,telegramNotificationLink:value=>value };
 const guideModule={exports:{}};
 vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(base,'lib/bot-guides.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText,{module:guideModule,exports:guideModule.exports});
-function load(file,{role='Владелец',userId=998579758,db=async()=>[],fetch=async()=>new Response(JSON.stringify({ok:true,result:{}})),send=async()=>true,session,cleanup=async()=>({processed:0,deleted:0})}={}){
+function load(file,{role='Владелец',userId=998579758,db=async()=>[],fetch=async()=>new Response(JSON.stringify({ok:true,result:{}})),send=async()=>true,session,env={},cleanup=async()=>({processed:0,deleted:0})}={}){
  const code=ts.transpileModule(fs.readFileSync(path.join(base,file),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
  const module={exports:{}};
- const auth={invalidateVerifiedSession:()=>{},getVerifiedSession:async()=>session||{user:{id:userId,username:'test_moderator',first_name:'Test'},role,isOwner:userId===998579758,shop:null},supabaseRequest:db,supabaseConfig:()=>({url:"https://fixture.supabase.co",key:"fixture"}),sendTelegramMessage:send,sendTelegramPost:async()=>true};
- vm.runInNewContext(code,{exports:module.exports,module,require:name=>name==='next/server'?{NextResponse:{json:(data,init={})=>new Response(JSON.stringify(data),{status:init.status||200,headers:init.headers})}}:name.includes('listing-photo-cleanup')?{cleanupDeletedListingPhotos:cleanup}:name.includes('telegram-links')?links:name.includes('bot-guides')?guideModule.exports:name.includes('telegram-identity')?{refreshTelegramIdentity:async user=>user}:name.includes('bot-publishing')?{handleBotPublishing:async()=>false}:auth,URL,URLSearchParams,Response,Buffer,AbortSignal,fetch,console,process:{env:{TELEGRAM_BOT_TOKEN:'test-fixture',TELEGRAM_WEBHOOK_SECRET:'test-secret'}}});
+ const auth={invalidateVerifiedSession:()=>{},getVerifiedSession:async()=>session||{user:{id:userId,username:'test_moderator',first_name:'Test'},role,isOwner:userId===998579758,shop:null},supabaseRequest:db,publicStorageUrl:path=>(env.LOCAL_STORAGE_PUBLIC_BASE||"https://fixture.supabase.co/storage/v1/object/public")+"/"+path.split("/").map(encodeURIComponent).join("/"),supabaseConfig:()=>({url:"https://fixture.supabase.co",key:"fixture"}),sendTelegramMessage:send,sendTelegramPost:async()=>true};
+ vm.runInNewContext(code,{exports:module.exports,module,require:name=>name==='next/server'?{NextResponse:{json:(data,init={})=>new Response(JSON.stringify(data),{status:init.status||200,headers:init.headers})}}:name.includes('listing-photo-cleanup')?{cleanupDeletedListingPhotos:cleanup}:name.includes('telegram-links')?links:name.includes('bot-guides')?guideModule.exports:name.includes('telegram-identity')?{refreshTelegramIdentity:async user=>user}:name.includes('bot-publishing')?{handleBotPublishing:async()=>false}:auth,URL,URLSearchParams,Response,Buffer,AbortSignal,fetch,console,process:{env:{TELEGRAM_BOT_TOKEN:'test-fixture',TELEGRAM_WEBHOOK_SECRET:'test-secret',...env}}});
  return module.exports;
 }
 const post=(body)=>({json:async()=>body,headers:{get:()=> 'test-secret'}});
@@ -282,4 +282,24 @@ test('authorized listing deletion drains cleanup queue; denied deletion does not
  assert.equal((await api.POST(post({action:'delete_own_listing',payload:{listingId:'1234567890000'}}))).status,200);assert.equal(cleaned,1);
  const denied=load('app/api/admin/manage/route.ts',{db,userId:12345,role:'Участник',cleanup:async()=>{cleaned++;}});
  assert.equal((await denied.POST(post({action:'delete_own_listing',payload:{listingId:'1234567890000'}}))).status,403);assert.equal(cleaned,1);
+});
+
+test('local backend settings take precedence while cloud settings remain available for rollback',()=>{
+ const api=load('lib/supabase.ts',{env:{LOCAL_BACKEND_URL:'https://local.example',LOCAL_BACKEND_SERVICE_KEY:'local-secret',SUPABASE_URL:'https://cloud.example',SUPABASE_SERVICE_ROLE_KEY:'cloud-secret',LOCAL_STORAGE_PUBLIC_BASE:'https://market.example/api/local-media'}});
+ assert.equal(api.supabaseConfig().url,'https://local.example');assert.equal(api.supabaseConfig().key,'local-secret');assert.equal(api.publicStorageUrl('marketplace-media/profile-cover/a b.jpg'),'https://market.example/api/local-media/marketplace-media/profile-cover/a%20b.jpg');
+ const cloud=load('lib/supabase.ts',{env:{SUPABASE_URL:'https://cloud.example',SUPABASE_SERVICE_ROLE_KEY:'cloud-secret'}});assert.equal(cloud.supabaseConfig().url,'https://cloud.example');
+});
+test('media proxy authenticates upstream without exposing server credentials',async()=>{
+ let headers;const api=load('app/api/local-media/[...path]/route.ts',{fetch:async(url,init)=>{headers=init.headers;return new Response(new Uint8Array([1,2,3]),{headers:{'content-type':'image/jpeg'}})}});
+ const r=await api.GET(get(),{params:{path:['marketplace-media','telegram-avatars','123','photo.jpg']}});assert.equal(r.status,200);assert.equal(headers.Authorization,'Bearer fixture');assert.equal(r.headers.get('Authorization'),null);assert.equal(r.headers.get('Content-Type'),'image/jpeg');
+ assert.equal((await api.GET(get(),{params:{path:['marketplace-media','..','config','secrets.jpg']}})).status,400);
+});
+test('media proxy rejects non-image responses and preserves missing-image status',async()=>{
+ const html=load('app/api/local-media/[...path]/route.ts',{fetch:async()=>new Response('<html/>',{headers:{'content-type':'text/html'}})});assert.equal((await html.GET(get(),{params:{path:['marketplace-media','x.jpg']}})).status,415);
+ const missing=load('app/api/local-media/[...path]/route.ts',{fetch:async()=>new Response(null,{status:404})});assert.equal((await missing.GET(get(),{params:{path:['marketplace-media','x.jpg']}})).status,404);
+});
+test('cleanup resolves public Vercel image URLs to local listing file paths',()=>{
+ const api=load('lib/listing-photo-cleanup.ts',{env:{LOCAL_STORAGE_PUBLIC_BASE:'https://market.example/api/local-media'}});
+ assert.equal(api.listingPhotoPath('https://market.example/api/local-media/marketplace-media/listings/a.jpg','https://local.example'),'listings/a.jpg');
+ assert.equal(api.listingPhotoPath('https://market.example/api/local-media/marketplace-media/profile-cover/a.jpg','https://local.example'),null);
 });
