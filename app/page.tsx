@@ -100,6 +100,13 @@ export default function Home() {
   const [favorites, setFavorites] = useState<number[]>([]);
   const [selected, setSelected] = useState<Ad | null>(null);
   const [showCreate, setShowCreate] = useState(false);
+  const publishInFlight = useRef(false);
+  const publishListingVersion = useRef(0);
+  // One key per draft, including retries after the server committed but its response was lost.
+  const publishDraft = useRef<{ requestId: string; listingId: number; uploads: Map<string, string> } | null>(null);
+  const listingDraftOpen = useRef(false);
+  const [publishStage, setPublishStage] = useState<"photos" | "submit" | null>(null);
+  const [publishError, setPublishError] = useState("");
   const [showNotifications, setShowNotifications] = useState(false);
   const [banner, setBanner] = useState(0);
   const [notice, setNotice] = useState("");
@@ -199,7 +206,7 @@ export default function Home() {
   const [notifications, setNotifications] = useState<{id:number|string; text:string; profile:string; url?:string; read?:boolean; title?:string; createdAt?:string;imageUrl?:string}[]>([]);
   const [profileViewCount, setProfileViewCount] = useState(0);
   const [shopViewCount, setShopViewCount] = useState(0);
-  const [listingGroup, setListingGroup] = useState<"частное" | "магазина" | "оба">("частное");
+  const [listingGroup, setListingGroup] = useState<NonNullable<Ad["listingGroup"]>>("частное");
   const [shopReviews, setShopReviews] = useState<{id?:string;shop:string;author:string;stars:number;text:string;status:string;dispute?:string}[]>([]);
   const [shopReviewStars,setShopReviewStars] = useState(5);
   const [shopReviewText,setShopReviewText] = useState("");
@@ -234,7 +241,7 @@ export default function Home() {
     if(launchPage==="faq")setTab("FAQ");
     if(launchPage==="shops")setTab("Магазины");
     if(launchPage==="profile")setTab("Личный кабинет");
-    if(launchPage==="publish"){setListingGroup("частное");setShowCreate(true);}
+    if(launchPage==="publish") openListingDraft("частное");
     if(!webApp?.initData)fetch("/api/marketplace/config",{cache:"no-store"}).then(r=>r.json()).then(config=>{if(Array.isArray(config.faq))setFaqCustomEntries(config.faq);}).catch(()=>undefined);
     const profileTarget = new URLSearchParams(window.location.search).get("profile");
     if (profileTarget) { setSellerProfileUsername(profileTarget.replace(/^@/, "")); setTab("Профиль продавца"); }
@@ -285,7 +292,7 @@ export default function Home() {
     if(!initData){setSessionReady(true);return;}
     let cancelled=false,busy=false,first=true;const controller=new AbortController();
     const refresh=async()=>{
-      if(busy||(!first&&document.hidden))return;busy=true;const version=profileWriteRef.current;
+      if(busy||(!first&&document.hidden))return;busy=true;const version=profileWriteRef.current,listingVersion=publishListingVersion.current;
       try{
         const response=await fetch("/api/marketplace/sync",{headers:{"x-telegram-init-data":initData},cache:"no-store",signal:controller.signal});
         const result=await response.json();if(!response.ok)throw new Error(result.error||"Не удалось загрузить пользователя.");if(cancelled)return;
@@ -302,16 +309,19 @@ export default function Home() {
         setSubscriptions(Array.from(new Set([...(data.shopSubscriptions||[]).map((id:string)=>`shop-id:${id}`),...(data.profileSubscriptions||[]).map((u:any)=>u.username||String(u.telegram_id))])));
         setDeletedShopSubscriptions(data.deletedShopSubscriptions||[]);
         if(Array.isArray(result.notifications))setNotifications(result.notifications.map((n:any)=>({id:n.id,text:n.text||n.message||"",profile:"Marketplace",title:n.title,imageUrl:n.imageUrl||"",read:!!n.read,createdAt:n.createdAt,url:n.actionUrl||""})));
-        if(Array.isArray(result.listings)){setAds(result.listings);const current=viewRef.current.selected;if(current)setSelected(result.listings.find((ad:any)=>String(ad.id)===String(current.id))||null);}
+        if(Array.isArray(result.listings)&&listingVersion===publishListingVersion.current){setAds(result.listings);const current=viewRef.current.selected;if(current)setSelected(result.listings.find((ad:any)=>String(ad.id)===String(current.id))||null);}
         const config=result.config;if(config){setCustomBanners(config.banners||[]);setManagedShops(config.shops||[]);setFaqCustomEntries(config.faq||[]);setFaqAdminEntries(config.faqAdmin||[]);}
         if(first){const query=new URLSearchParams(window.location.search);const ad=result.listings?.find((r:any)=>String(r.id)===(query.get("ad")||restoredAdRef.current));if(ad)setSelected(ad);const shop=config?.shops?.find((r:any)=>String(r.id)===query.get("shop"));if(shop){setShopName(shop.name);setTab("Витрина магазина");}
           if(query.get("review")){const r=await fetch(`/api/marketplace/reviews?review=${encodeURIComponent(query.get("review")||"")}`,{headers:{"x-telegram-init-data":initData}});if(r.ok){const review=await r.json();if(review.shop){setShopName(review.shop.name);setTab("Витрина магазина");}else{setSellerProfileUsername(String(review.review.target_telegram_id));setTab("Профиль продавца");}}}
           window.history.replaceState(null,"",window.location.pathname);
         }
+        // Reports and staff lookups continue without holding the marketplace loading screen.
+        setSessionReady(true);
         if(["Владелец","Заместитель владельца","Администратор","Модератор","Стажёр"].includes(data.role)){
-          const [reportsResponse,rolesResponse]=await Promise.all([fetch("/api/admin/reports",{headers:{"x-telegram-init-data":initData},cache:"no-store",signal:controller.signal}),["Владелец","Заместитель владельца"].includes(data.role)?fetch("/api/admin/roles",{headers:{"x-telegram-init-data":initData},cache:"no-store",signal:controller.signal}):Promise.resolve(null)]);
-          if(reportsResponse.ok){const body=await reportsResponse.json();if(!cancelled)setReports(body.reports||[]);}
-          if(rolesResponse?.ok){const body=await rolesResponse.json();if(!cancelled)setStaffRoles(Object.fromEntries((body.staffRoles||[]).map((r:any)=>[`id:${r.telegramId}`,r.role])));}
+          void Promise.all([fetch("/api/admin/reports",{headers:{"x-telegram-init-data":initData},cache:"no-store",signal:controller.signal}),["Владелец","Заместитель владельца"].includes(data.role)?fetch("/api/admin/roles",{headers:{"x-telegram-init-data":initData},cache:"no-store",signal:controller.signal}):Promise.resolve(null)]).then(async ([reportsResponse,rolesResponse])=>{
+            if(reportsResponse.ok){const body=await reportsResponse.json();if(!cancelled)setReports(body.reports||[]);}
+            if(rolesResponse?.ok){const body=await rolesResponse.json();if(!cancelled)setStaffRoles(Object.fromEntries((body.staffRoles||[]).map((r:any)=>[`id:${r.telegramId}`,r.role])));}
+          }).catch(()=>undefined);
         }
       }catch(error){if(!cancelled&&first){setServerAuthenticated(false);setSessionError(readableError(error,"Не удалось загрузить пользователя."));}}
       finally{busy=false;if(!cancelled){first=false;setSessionReady(true);}}
@@ -683,45 +693,131 @@ export default function Home() {
     setReports(old=>[{id:row?.id||Date.now(),serverId:row?.id,title:accountReportTitle,seller:sellerProfileUsername,reason:accountReportReason,details:accountReportText.trim(),status:accountReportReason.toLowerCase().includes("мошеннич")?"Новая · объект временно скрыт":"Новая",decisionComment:"",objectType:accountReportObjectType,objectId:accountReportObjectId,reporter:telegramUser?.username?`@${telegramUser.username}`:`ID ${telegramUser?.id||"—"}`,reporterId:telegramUser?.id},...old]);
     setShowAccountReport(false); setAccountReportText(""); flash("Жалоба отправлена на серверную очередь модерации.");
   }
-  async function createAd() {
-    if (!newTitle.trim()) { flash("Напишите название."); return; }
-    if(!newDescription.trim()){flash("Напишите описание.");return;}
-    if(!newPhotos.length){flash("Добавьте хотя бы одну фотографию.");return;}
-    let savedPhotoUrls = [...newPhotos];
-    if (serverAuthenticated && savedPhotoUrls.some(url=>url.startsWith("data:"))) {
-      const uploaded:string[]=[];
-      for (const photo of savedPhotoUrls) {
-        if (photo.startsWith("data:")) { const url=await secureUpload(photo,"listings"); if(!url) return; uploaded.push(url); }
-        else uploaded.push(photo);
-      }
-      savedPhotoUrls=uploaded;
+  function resetListingDraft(group: NonNullable<Ad["listingGroup"]>, source?: Ad) {
+    publishDraft.current = null;
+    setPublishError("");
+    setListingGroup(group);
+    setNewTitle(source?.title ?? "");
+    setNewPrice(source ? String(source.price) : "");
+    setNewCategory(source?.category ?? "Одежда");
+    setNewSub(source?.sub ?? "Б/у");
+    setNewDescription(source?.description ?? "");
+    setNewPhotos(source?.photoUrls ?? []);
+    setNewListingType(source?.listingType ?? "Продажа");
+  }
+
+  function openListingDraft(group: NonNullable<Ad["listingGroup"]>, source?: Ad) {
+    if (publishInFlight.current) return;
+    if (!listingDraftOpen.current || source) resetListingDraft(group, source);
+    listingDraftOpen.current = true;
+    setShowCreate(true);
+  }
+
+  function dismissListingDraft(discard = false) {
+    if (publishInFlight.current) return;
+    if (discard) {
+      listingDraftOpen.current = false;
+      resetListingDraft(listingGroup);
     }
-    const ad: Ad = {
-      id: Date.now(), title: newTitle.trim(), category: newCategory, sub: newSub,
-      price: Number(newPrice) || 0, views: 0, seller: "you", sellerTelegramId:telegramUser?.id, emoji: "📦",
-      tone: "lavender", description: newDescription || "Описание не добавлено.",
-      photos: savedPhotoUrls.length, photoUrls: savedPhotoUrls, listingType: newListingType, listingGroup: listingGroup === "оба" ? "магазина" : listingGroup,
-      shopId: listingGroup !== "частное" ? currentUserShop?.id : undefined
-    };
-    const publishPrivate = {...ad, listingGroup:"частное" as const};
-    const publishShop = {...ad, listingGroup:"магазина" as const};
-    setAds(old => listingGroup === "оба" ? [{...publishPrivate,id:ad.id+1},{...publishShop,id:ad.id},...old] : [ad,...old]);
-    setViewHistory(old => [ad.id, ...old.filter(id => id !== ad.id)]); setShowCreate(false); if(tab!=="Витрина магазина"&&tab!=="ЛК магазин") setTab("Личный кабинет");
-    if(serverAuthenticated) {
-      try {
-        const initData=window.Telegram?.WebApp?.initData||"";
-        const variants=listingGroup==="оба"?[{...ad,id:ad.id+1,listingGroup:"частное" as const},{...ad,listingGroup:"магазина" as const}]:[ad];
-        let notified=0;
-        for(const item of variants) {
-          const response=await fetch("/api/marketplace/publish",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({initData,listingId:String(item.id),title:item.title,category:item.category,subcategory:item.sub,price:item.price,description:item.description,photoUrls:item.photoUrls||[],listingType:item.listingType,listingGroup:item.listingGroup}),cache:"no-store"});
-          const result=await response.json();
-          if(!response.ok) throw new Error(result.error||"Не удалось сохранить объявление на сервере.");
-          notified+=Number(result.notified||0);
+    setShowCreate(false);
+  }
+
+  async function createAd() {
+    if (publishInFlight.current) return;
+    const title = newTitle.trim();
+    const description = newDescription.trim();
+    if (!title) { setPublishError("Напишите название."); return; }
+    if (!description) { setPublishError("Напишите описание."); return; }
+    if (!newPhotos.length) { setPublishError("Добавьте хотя бы одну фотографию."); return; }
+    if (listingGroup === "магазина" && !hasShopAccess) { setPublishError("Для публикации в магазине нужна подтверждённая роль владельца."); return; }
+
+    const initData = window.Telegram?.WebApp?.initData;
+    if (initData && !serverAuthenticated) { setPublishError("Не удалось подтвердить сессию Telegram. Откройте мини-приложение заново."); return; }
+    publishInFlight.current = true;
+    setPublishError("");
+    setPublishStage(initData && newPhotos.some(photo => photo.startsWith("data:")) ? "photos" : "submit");
+    try {
+      if (!publishDraft.current) {
+        publishDraft.current = { requestId: window.crypto.randomUUID(), listingId: Date.now(), uploads: new Map() };
+      }
+      const draft = publishDraft.current;
+      const pendingUploads = new Map<string, Promise<string | null>>();
+      const photoUrls = await Promise.all(newPhotos.map(photo => {
+        if (!initData || !photo.startsWith("data:")) return photo;
+        const cached = draft.uploads.get(photo);
+        if (cached) return cached;
+        const pending = pendingUploads.get(photo);
+        if (pending) return pending;
+        const upload = secureUpload(photo, "listings").then(url => {
+          if (url) draft.uploads.set(photo, url);
+          return url;
+        });
+        pendingUploads.set(photo, upload);
+        return upload;
+      }));
+      const savedPhotoUrls = photoUrls.filter((url): url is string => !!url);
+      if (savedPhotoUrls.length !== newPhotos.length) {
+        setPublishError("Не удалось загрузить все фотографии. Повторите попытку — уже загруженные фото сохранятся.");
+        return;
+      }
+
+      let ad: Ad = {
+        id: draft.listingId, title, category: newCategory, sub: newSub,
+        price: Number(newPrice) || 0, views: 0, seller: "you", sellerTelegramId: telegramUser?.id,
+        emoji: "📦", tone: "lavender", description, photos: savedPhotoUrls.length, photoUrls: savedPhotoUrls,
+        listingType: newListingType, listingGroup, shopId: listingGroup === "магазина" ? currentUserShop?.id : undefined,
+      };
+      let addToFeed = true;
+      let message = "Объявление добавлено только в этом браузере. Откройте Mini App через Telegram для публикации на сервере.";
+      if (initData) {
+        setPublishStage("submit");
+        const response = await fetch("/api/marketplace/publish", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            initData, publishRequestId: draft.requestId, listingId: String(ad.id),
+            title, category: ad.category, subcategory: ad.sub, price: ad.price, description,
+            photoUrls: savedPhotoUrls, listingType: ad.listingType, listingGroup,
+          }),
+          cache: "no-store",
+        });
+        const result = await response.json();
+        if (!response.ok || result.ok !== true) throw new Error(result.error || "Не удалось сохранить объявление на сервере.");
+        const id = Number(result.listingId ?? draft.listingId);
+        if (!Number.isSafeInteger(id) || id <= 0) throw new Error("Сервер вернул неверный номер объявления. Повторите попытку.");
+        ad.id = id;
+        // A sync started before this write may otherwise erase the newly confirmed listing.
+        publishListingVersion.current++;
+        message = result.replayed === true ? "Объявление уже опубликовано." : "Объявление опубликовано.";
+        if (result.replayed === true) {
+          // The first attempt may have succeeded with different text. Only display the saved version.
+          addToFeed = false;
+          try {
+            const saved = await fetch("/api/marketplace/listings", { headers: { "x-telegram-init-data": initData }, cache: "no-store" });
+            if (saved.ok) {
+              const body = await saved.json();
+              const listing = Array.isArray(body.listings) ? body.listings.find((item: Ad) => Number(item.id) === id) : undefined;
+              if (listing) { ad = listing; addToFeed = true; }
+            }
+          } catch { /* The regular sync will pick up the saved listing. */ }
         }
-        flash(`Объявление сохранено на сервере.${notified?` Уведомлено подписчиков: ${notified}.`:""}`);
-      } catch(error) { flash(error instanceof Error?`${error.message} Локальная копия осталась в этом браузере.`:"Ошибка сохранения. Локальная копия осталась в этом браузере."); }
-    } else flash("Объявление добавлено только в этом браузере. Откройте Mini App через Telegram для публикации на сервере.");
-    setNewTitle(""); setNewPrice(""); setNewDescription(""); setNewPhotos([]); setNewListingType("Продажа"); setListingGroup((tab === "Витрина магазина" || tab === "ЛК магазин") ? "магазина" : "частное");
+      }
+
+      if (addToFeed) {
+        setAds(old => old.some(item => item.id === ad.id) ? old : [ad, ...old]);
+        setViewHistory(old => [ad.id, ...old.filter(id => id !== ad.id)]);
+      }
+      listingDraftOpen.current = false;
+      resetListingDraft(listingGroup);
+      setShowCreate(false);
+      if (tab !== "Витрина магазина" && tab !== "ЛК магазин") setTab("Личный кабинет");
+      flash(message);
+    } catch (error) {
+      setPublishError(readableError(error, "Не удалось опубликовать объявление. Черновик сохранён — попробуйте ещё раз."));
+    } finally {
+      publishInFlight.current = false;
+      setPublishStage(null);
+    }
   }
   async function trackListingView(ad: Ad) {
     const initData = window.Telegram?.WebApp?.initData;
@@ -850,7 +946,7 @@ export default function Home() {
           <div className="content">
             {tab === "Главная" && <>
               <div className={`hero ${currentBanner.color}`} style={(currentBanner as any).image ? {backgroundImage:`linear-gradient(90deg,rgba(25,18,48,.92),rgba(25,18,48,.35)),url(${(currentBanner as any).image})`,backgroundSize:"cover",backgroundPosition:"center"} : undefined}>
-                <div className="hero-copy"><span className="hero-kicker"><Sparkles size={13}/> {currentBanner.kicker}</span><h1>{currentBanner.title.split("\n").map((text,i)=><span key={i}>{text}<br/></span>)}</h1><p>{currentBanner.sub}</p><button className="hero-button" onClick={()=>{const current=currentBanner as any;if(current.action==="group"){if(window.Telegram?.WebApp?.openTelegramLink)window.Telegram.WebApp.openTelegramLink(GROUP_URL);else window.open(GROUP_URL,"_blank","noopener,noreferrer");}else if(current.action==="publish"){setListingGroup("частное");setShowCreate(true);}else if(current.action==="faq")setTab("FAQ");else if(current.url)window.open(current.url,"_blank","noopener,noreferrer");}}>{(currentBanner as any).button||"Подробнее"} <ArrowUpRight size={16}/></button></div>
+                <div className="hero-copy"><span className="hero-kicker"><Sparkles size={13}/> {currentBanner.kicker}</span><h1>{currentBanner.title.split("\n").map((text,i)=><span key={i}>{text}<br/></span>)}</h1><p>{currentBanner.sub}</p><button className="hero-button" onClick={()=>{const current=currentBanner as any;if(current.action==="group"){if(window.Telegram?.WebApp?.openTelegramLink)window.Telegram.WebApp.openTelegramLink(GROUP_URL);else window.open(GROUP_URL,"_blank","noopener,noreferrer");}else if(current.action==="publish"){openListingDraft("частное");}else if(current.action==="faq")setTab("FAQ");else if(current.url)window.open(current.url,"_blank","noopener,noreferrer");}}>{(currentBanner as any).button||"Подробнее"} <ArrowUpRight size={16}/></button></div>
                 <div className="hero-art"><div className="orbit orbit-one"/><div className="orbit orbit-two"/><div className="hero-cube">М<span>.</span></div><div className="float-card float-one">✦ <b>Новые находки</b></div><div className="float-card float-two"><Heart size={14} fill="currentColor"/> Твоё избранное</div></div>
                 <div className="banner-controls"><span>{String(banner+1).padStart(2,"0")} <i>/ {String(allBanners.length).padStart(2,"0")}</i></span><button onClick={() => setBanner((banner+allBanners.length-1)%allBanners.length)} aria-label="Предыдущий баннер"><ChevronLeft size={17}/></button><button onClick={() => setBanner((banner+1)%allBanners.length)} aria-label="Следующий баннер"><ChevronRight size={17}/></button><div className="banner-progress"><span style={{width: `${(banner+1)/allBanners.length*100}%`}}/></div></div>
               </div>
@@ -869,7 +965,7 @@ export default function Home() {
               </section></div>}
               <div className="home-quick-filters" aria-label="Тип объявления">{["Все","Продажа","Покупка","Обмен"].map(type=><button key={type} className={listingType===type?"active":""} aria-pressed={listingType===type} onClick={()=>setListingType(type)}>{type==="Все"?"Все объявления":type==="Продажа"?"Продают":type==="Обмен"?"Обмен":"Ищут"}</button>)}{(priceFrom||priceTo||selectedSubs.length>0)&&<button className="home-filter-summary" onClick={()=>setShowFilters(true)}><SlidersHorizontal size={13}/> Параметры</button>}</div>
               {category!=="Все" && !showFilters && <div className="subcategory-row"><button className={sub==="Все" && selectedSubs.length===0?"sub-chip chosen-sub":"sub-chip"} onClick={()=>{setSub("Все");setSelectedSubs([])}}>Все</button>{(subcategories[category]||[]).map(s=><button key={s} className={selectedSubs.includes(s)||sub===s?"sub-chip chosen-sub":"sub-chip"} onClick={()=>toggleSubcategory(s)}>{s}</button>)}</div>}
-              <AccountSearch onOpen={id=>{setSellerProfileUsername(id);setTab("Профиль продавца");}}/><div className="home-create-row"><div><strong>Дай вещам вторую жизнь</strong><span>Твоё объявление увидят участники площадки</span></div><button className="secondary-button home-bot-publish" onClick={()=>{const url=`https://t.me/${BOT_USERNAME}?start=publish`;if(window.Telegram?.WebApp?.openTelegramLink)window.Telegram.WebApp.openTelegramLink(url);else window.open(url,"_blank","noopener,noreferrer");}}><Send size={17}/> Выложить через бота</button><button className="primary-button home-create-button" onClick={()=>{setListingGroup("частное");setShowCreate(true)}}><Plus size={17}/> Создать объявление</button></div>
+              <AccountSearch onOpen={id=>{setSellerProfileUsername(id);setTab("Профиль продавца");}}/><div className="home-create-row"><div><strong>Дай вещам вторую жизнь</strong><span>Твоё объявление увидят участники площадки</span></div><button className="secondary-button home-bot-publish" onClick={()=>{const url=`https://t.me/${BOT_USERNAME}?start=publish`;if(window.Telegram?.WebApp?.openTelegramLink)window.Telegram.WebApp.openTelegramLink(url);else window.open(url,"_blank","noopener,noreferrer");}}><Send size={17}/> Выложить через бота</button><button className="primary-button home-create-button" onClick={()=>openListingDraft("частное")}><Plus size={17}/> Создать объявление</button></div>
               <div className="section-heading listing-heading" id="listing"><div><span className="section-overline">СВЕЖЕЕ НА ПЛОЩАДКЕ</span><h2>Лента объявлений <span className="heading-count">{filtered.length}</span></h2></div><select className="sort-select" aria-label="Сортировка объявлений" value={sortBy} onChange={e=>setSortBy(e.target.value)}><option value="newest">Сначала новые</option><option value="priceAsc">Сначала дешевле</option><option value="priceDesc">Сначала дороже</option></select></div>
               <div className="ad-grid">{filtered.map(ad=><AdCard key={ad.id} ad={ad} liked={favorites.includes(ad.id)} onOpen={()=>{setSelected(ad);setViewHistory(old=>[ad.id,...old.filter(id=>id!==ad.id)]);setAds(old=>old.map(x=>x.id===ad.id?{...x,views:x.views+1}:x));trackListingView(ad);}} onLike={()=>toggleFavorite(ad.id)} onReport={()=>setReportTarget(ad)}/>)}</div>
               {filtered.length===0 && <div className="empty-state"><Search size={30}/><h3>Ничего не найдено</h3><p>Попробуй изменить запрос или категорию.</p><button className="secondary-button" onClick={resetFilters}>Сбросить фильтры</button></div>}
@@ -904,7 +1000,7 @@ export default function Home() {
               </div>
               <RestrictionsPanel/>
               <ReviewsPanel type="profile" target={telegramUser?.id} ownerId={telegramUser?.id} title="Мой профиль" currentUserId={telegramUser?.id} platformOwner={isOwnerAccount}/>
-              <div className="section-heading"><div><span className="section-overline">УПРАВЛЕНИЕ</span><h2>Мои частные объявления</h2></div><button className="primary-button" onClick={() => { setListingGroup("частное"); setNewTitle(""); setNewPrice(""); setNewDescription(""); setNewPhotos([]); setShowCreate(true); }}><Plus size={16} /> Добавить</button></div>
+              <div className="section-heading"><div><span className="section-overline">УПРАВЛЕНИЕ</span><h2>Мои частные объявления</h2></div><button className="primary-button" onClick={() => openListingDraft("частное")}><Plus size={16} /> Добавить</button></div>
               <div className="ad-grid">{ads.filter(a => (a.seller === "you" || a.sellerTelegramId === telegramUser?.id) && a.listingGroup !== "магазина").map(ad => <div key={ad.id}><div className="listing-origin-tag">👤 Частное объявление</div><AdCard onAvailabilityChange={status=>setAds(old=>old.map(a=>a.id===ad.id?{...a,publicationStatus:status}:a))} ad={ad} liked={favorites.includes(ad.id)} onOpen={() => { setViewHistory(old => [ad.id, ...old.filter(id => id !== ad.id)]); setSelected(ad); }} onLike={() => toggleFavorite(ad.id)} onReport={() => setReportTarget(ad)} /><div className="action-row"><button className="secondary-button compact" onClick={() => { setNewTitle(ad.title); setNewPrice(String(ad.price)); setNewCategory(ad.category); setNewSub(ad.sub); setNewDescription(ad.description); setNewPhotos(ad.photoUrls || []); setListingGroup("частное"); setShowCreate(true); }}><Pencil size={14} /> Подготовить копию</button><button className="danger-button compact" onClick={async () => { if (!window.confirm("Удалить частное объявление окончательно?")) return; const saved = serverAuthenticated ? await secureAdminRequest("delete_own_listing", { listingId: String(ad.id) }) : null; if (serverAuthenticated && !saved) return; setViewHistory(old => [ad.id, ...old.filter(id => id !== ad.id)]); setAds(old => old.filter(x => x.id !== ad.id)); audit("Удалено частное объявление", ad.title); flash(serverAuthenticated ? "Объявление удалено с сервера." : "Удалено только в этом браузере."); }}><Trash2 size={14} /> Удалить</button></div></div>)}</div>
               {ads.filter(a => (a.seller === "you" || a.sellerTelegramId === telegramUser?.id) && a.listingGroup !== "магазина").length === 0 && <div className="empty-state"><Package size={26} /><h3>Частных объявлений пока нет</h3><p>Объявления магазинов отображаются только в личном кабинете соответствующего магазина.</p></div>}
             </>}
@@ -965,12 +1061,12 @@ export default function Home() {
                   <Stat icon={<Eye />} label="Просмотры витрины" value={String(shopViewCount)} />
                 </div>
                 <ReviewsPanel type="shop" target={currentUserShop?.id} ownerId={currentUserShop?.owner_telegram_id} title={currentUserShop?.name} currentUserId={telegramUser?.id}/>
-                <div className="shop-sticky-create"><div><b>Добавить публикацию в магазин</b><small>Она будет видна в витрине магазина, а не в личных объявлениях.</small></div><button className="primary-button" onClick={() => { setNewTitle(""); setNewPrice(""); setNewDescription(""); setNewPhotos([]); setListingGroup("магазина"); setShowCreate(true); }}><Plus size={16} /> Создать объявление</button></div>
+                <div className="shop-sticky-create"><div><b>Добавить публикацию в магазин</b><small>Она будет видна в витрине магазина, а не в личных объявлениях.</small></div><button className="primary-button" onClick={() => openListingDraft("магазина")}><Plus size={16} /> Создать объявление</button></div>
                 <section className="shop-owner-listings">
                   <div className="section-heading"><div><span className="section-overline">КАТАЛОГ</span><h2>Объявления магазина</h2></div><span className="result-count">{ads.filter(a => isAdForShop(a, currentUserShop || {})).length} публикаций</span></div>
                   <div className="ad-grid">{ads.filter(a => isAdForShop(a, currentUserShop || {})).map(ad => <div key={ad.id}>
                     <div className="listing-origin-tag">🏪 Только магазин</div><AdCard onAvailabilityChange={status=>setAds(old=>old.map(a=>a.id===ad.id?{...a,publicationStatus:status}:a))} ad={ad} liked={favorites.includes(ad.id)} onOpen={() => { setViewHistory(old => [ad.id, ...old.filter(id => id !== ad.id)]); setSelected(ad); }} onLike={() => toggleFavorite(ad.id)} onReport={() => setReportTarget(ad)} />
-                    <div className="action-row"><button className="secondary-button compact" onClick={() => { setNewTitle(ad.title); setNewPrice(String(ad.price)); setNewCategory(ad.category); setNewSub(ad.sub); setNewDescription(ad.description); setNewPhotos(ad.photoUrls || []); setListingGroup("магазина"); flash("Чтобы изменить опубликованную запись, отредактируйте данные и опубликуйте новую версию; старая запись не удаляется автоматически."); setShowCreate(true); }}><Pencil size={14} /> Подготовить копию</button>
+                    <div className="action-row"><button className="secondary-button compact" onClick={() => { openListingDraft("магазина", ad); flash("Чтобы изменить опубликованную запись, отредактируйте данные и опубликуйте новую версию; старая запись не удаляется автоматически."); }}><Pencil size={14} /> Подготовить копию</button>
                     <button className="danger-button compact" onClick={async () => { if (!window.confirm("Удалить это объявление магазина окончательно?")) return; if (serverAuthenticated) { const saved = await secureAdminRequest("delete_own_shop_listing", { listingId: String(ad.id) }); if (!saved) return; } setViewHistory(old => [ad.id, ...old.filter(id => id !== ad.id)]); setAds(old => old.filter(x => x.id !== ad.id)); audit("Удалено объявление магазина", ad.title); flash(serverAuthenticated ? "Объявление и связанные данные удалены с сервера." : "Удалено только из текущего браузера. Откройте приложение через Telegram для серверного удаления."); }}><Trash2 size={14} /> Удалить</button></div>
                   </div>)}{ads.filter(a => isAdForShop(a, currentUserShop || {})).length === 0 && <div className="empty-state"><Package size={28} /><h3>Пока нет объявлений магазина</h3><p>Создайте первую публикацию кнопкой выше. Она появится только в витрине магазина.</p></div>}</div>
                 </section>
@@ -1037,7 +1133,7 @@ export default function Home() {
         <div className="modal-actions"><button className="secondary-button" onClick={() => setReportTarget(null)}>Отмена</button><button className="primary-button" onClick={sendReport}><Flag size={16}/> Отправить жалобу</button></div><p className="form-hint">Не добавляйте пароли, коды входа или полные данные банковских карт.</p>
       </div></div>}
 
-      {showCreate && <div className="modal-backdrop" onClick={()=>setShowCreate(false)}><div className="modal" onClick={e=>e.stopPropagation()}><div className="modal-head"><div><span className="section-overline">НОВАЯ ПУБЛИКАЦИЯ</span><h2>Создать объявление</h2></div><button className="icon-button" onClick={()=>setShowCreate(false)}><X size={18}/></button></div><div className="form-field"><label>Название объявления *</label><input value={newTitle} onChange={e=>setNewTitle(e.target.value)} placeholder="Например, наушники в отличном состоянии"/></div><div className="form-field"><label>Тип объявления *</label><div className="filter-choice-row">{(["Продажа","Покупка","Обмен"] as const).map(t=><button type="button" key={t} className={`filter-choice ${newListingType===t?"selected":""}`} onClick={()=>setNewListingType(t)}>{t}</button>)}</div><small className="form-hint">Продажа — вы предлагаете товар. Покупка — вы ищете товар, например подик.</small></div><div className="form-two"><div className="form-field"><label>Категория *</label><select value={newCategory} onChange={e=>{setNewCategory(e.target.value);setNewSub(subcategories[e.target.value]?.[0]||"Б/у")}}>{categories.filter(c=>c!=="Все").map(c=><option key={c}>{c}</option>)}</select></div><div className="form-field"><label>Подкатегория *</label><select value={newSub} onChange={e=>setNewSub(e.target.value)}>{(subcategories[newCategory]||["Б/у"]).map(s=><option key={s}>{s}</option>)}</select>{newCategory==="Vape"&&<small className="form-hint vape-help">{newSub==="Расходники"?"В расходники входят: жидкость, одноразки, картриджи, испарители и другие расходники для обслуживания.":newSub==="Подики"?"В подики входят под-системы.":"В услуги входит ремонт."}</small>}</div></div><div className="form-field"><label>Куда разместить объявление?</label><div className="filter-choice-row">{[{v:"частное",t:"Частное объявление"},{v:"магазина",t:"В магазине"},{v:"оба",t:"В магазин и в ленту"}].map(opt=><button type="button" key={opt.v} className={`filter-choice ${listingGroup===opt.v?"selected":""}`} onClick={()=>setListingGroup(opt.v as "частное"|"магазина"|"оба")} disabled={opt.v!=="частное"&&!hasShopAccess}>{opt.t}</button>)}</div><small className="form-hint">На главной странице по умолчанию — частное объявление. Из витрины магазина — объявление магазина. Для размещения в магазине аккаунту должна быть назначена роль владельца магазина.</small></div><div className="form-field"><label>Описание *</label><textarea value={newDescription} onChange={e=>setNewDescription(e.target.value)} placeholder="Расскажи подробнее о товаре..." rows={3}/></div><div className="form-field"><label>Цена, ₽</label><input type="number" min="0" value={newPrice} onChange={e=>setNewPrice(e.target.value)} placeholder="0 — договорная"/></div><div className="form-field"><label>Фотографии * <span>({newPhotos.length}/3)</span></label><label className="upload-box" htmlFor="ad-photo-upload"><Plus size={22}/><b>Выбрать из галереи / файлов</b><small>Можно выбрать до 3 фото с телефона или компьютера</small></label><input id="ad-photo-upload" type="file" accept="image/*" multiple hidden onChange={e=>{const files=(Array.from(e.target.files||[]) as File[]).slice(0,3-newPhotos.length);files.forEach(file=>{const reader=new FileReader();reader.onload=()=>setNewPhotos(old=>old.length<3?[...old,String(reader.result)]:old);reader.readAsDataURL(file)});e.currentTarget.value=""}}/>{newPhotos.length>0&&<div className="picked-photos">{newPhotos.map((src,i)=><div key={i}><img src={src} alt={`Фото ${i+1}`}/><button type="button" onClick={()=>setNewPhotos(old=>old.filter((_,j)=>j!==i))}>×</button></div>)}</div>}</div><div className="modal-actions"><button className="secondary-button" onClick={()=>setShowCreate(false)}>Отмена</button><button className="primary-button" onClick={createAd}><Plus size={16}/> Опубликовать</button></div><p className="form-hint">Фото выбираются с устройства и пока сохраняются в этом браузере.</p></div></div>}
+      {showCreate && <div className="modal-backdrop" onClick={()=>dismissListingDraft()}><div className="modal" role="dialog" aria-modal="true" aria-labelledby="create-listing-title" onClick={e=>e.stopPropagation()}><div className="modal-head"><div><span className="section-overline">НОВАЯ ПУБЛИКАЦИЯ</span><h2 id="create-listing-title">Создать объявление</h2></div><button type="button" className="icon-button" aria-label="Закрыть черновик" disabled={!!publishStage} onClick={()=>dismissListingDraft()}><X size={18}/></button></div><fieldset disabled={!!publishStage} style={{border:0, padding:0, margin:0, minInlineSize:0}}><div className="form-field"><label>Название объявления *</label><input value={newTitle} onChange={e=>setNewTitle(e.target.value)} placeholder="Например, наушники в отличном состоянии"/></div><div className="form-field"><label>Тип объявления *</label><div className="filter-choice-row">{(["Продажа","Покупка","Обмен"] as const).map(t=><button type="button" key={t} className={`filter-choice ${newListingType===t?"selected":""}`} onClick={()=>setNewListingType(t)}>{t}</button>)}</div><small className="form-hint">Продажа — вы предлагаете товар. Покупка — вы ищете товар, например подик.</small></div><div className="form-two"><div className="form-field"><label>Категория *</label><select value={newCategory} onChange={e=>{setNewCategory(e.target.value);setNewSub(subcategories[e.target.value]?.[0]||"Б/у")}}>{categories.filter(c=>c!=="Все").map(c=><option key={c}>{c}</option>)}</select></div><div className="form-field"><label>Подкатегория *</label><select value={newSub} onChange={e=>setNewSub(e.target.value)}>{(subcategories[newCategory]||["Б/у"]).map(s=><option key={s}>{s}</option>)}</select>{newCategory==="Vape"&&<small className="form-hint vape-help">{newSub==="Расходники"?"В расходники входят: жидкость, одноразки, картриджи, испарители и другие расходники для обслуживания.":newSub==="Подики"?"В подики входят под-системы.":"В услуги входит ремонт."}</small>}</div></div><div className="form-field"><label>Куда разместить объявление?</label><div className="filter-choice-row">{[{v:"частное",t:"Частное объявление"},{v:"магазина",t:"В магазине"}].map(opt=><button type="button" key={opt.v} className={`filter-choice ${listingGroup===opt.v?"selected":""}`} onClick={()=>setListingGroup(opt.v as NonNullable<Ad["listingGroup"]>)} disabled={opt.v!=="частное"&&!hasShopAccess}>{opt.t}</button>)}</div><small className="form-hint">На главной странице по умолчанию — частное объявление. Из витрины магазина — объявление магазина. Для размещения в магазине аккаунту должна быть назначена роль владельца магазина.</small></div><div className="form-field"><label>Описание *</label><textarea value={newDescription} onChange={e=>setNewDescription(e.target.value)} placeholder="Расскажи подробнее о товаре..." rows={3}/></div><div className="form-field"><label>Цена, ₽</label><input type="number" min="0" value={newPrice} onChange={e=>setNewPrice(e.target.value)} placeholder="0 — договорная"/></div><div className="form-field"><label>Фотографии * <span>({newPhotos.length}/3)</span></label><label className="upload-box" htmlFor="ad-photo-upload"><Plus size={22}/><b>Выбрать из галереи / файлов</b><small>Можно выбрать до 3 фото с телефона или компьютера</small></label><input id="ad-photo-upload" type="file" accept="image/*" multiple hidden onChange={e=>{const files=(Array.from(e.target.files||[]) as File[]).slice(0,3-newPhotos.length);files.forEach(file=>{const reader=new FileReader();reader.onload=()=>setNewPhotos(old=>old.length<3?[...old,String(reader.result)]:old);reader.readAsDataURL(file)});e.currentTarget.value=""}}/>{newPhotos.length>0&&<div className="picked-photos">{newPhotos.map((src,i)=><div key={i}><img src={src} alt={`Фото ${i+1}`}/><button type="button" onClick={()=>setNewPhotos(old=>old.filter((_,j)=>j!==i))}>×</button></div>)}</div>}</div></fieldset><div className="modal-actions"><button type="button" className="secondary-button" disabled={!!publishStage} onClick={()=>dismissListingDraft(true)}>Отмена</button><button type="button" className="primary-button" disabled={!!publishStage} onClick={createAd}><Plus size={16}/> {publishStage ? "Публикуем…" : "Опубликовать"}</button></div><p className="form-hint" role="status" aria-live="polite">{publishStage === "photos" ? "Загружаем фотографии…" : publishStage === "submit" ? "Сохраняем объявление…" : "До трёх фотографий. Объявление появится после сохранения."}</p>{publishError && <p className="form-hint" role="alert">{publishError}</p>}</div></div>}
 
       {showAccountReport && <div className="modal-backdrop" onClick={()=>setShowAccountReport(false)}><div className="modal" onClick={e=>e.stopPropagation()}><div className="modal-head"><div><span className="section-overline">БЕЗОПАСНОСТЬ</span><h2>Пожаловаться: {accountReportTitle||`@${sellerProfileUsername}`}</h2></div><button className="icon-button" onClick={()=>setShowAccountReport(false)}><X size={18}/></button></div><div className="form-field"><label>Причина жалобы</label><select value={accountReportReason} onChange={e=>setAccountReportReason(e.target.value)}>{["Подозрение на мошенничество","Выдаёт себя за другого человека","Оскорбления или угрозы","Спам и навязчивая реклама","Фальшивый или накрученный аккаунт","Обход блокировки","Публикация чужих личных данных","Нарушение правил платформы","Другая причина"].map(x=><option key={x}>{x}</option>)}</select></div><div className="form-field"><label>Подробности</label><textarea rows={4} value={accountReportText} onChange={e=>setAccountReportText(e.target.value)} placeholder="Опишите, что произошло: факты, дату и связанные объявления"/></div><div className="modal-actions"><button className="secondary-button" onClick={()=>setShowAccountReport(false)}>Отмена</button><button className="primary-button" onClick={sendAccountReport}><Flag size={16}/> Отправить жалобу</button></div></div></div>}
       {notice && <div className="toast"><CheckCircle2 size={17}/>{notice}</div>}

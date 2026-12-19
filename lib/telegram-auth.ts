@@ -1,4 +1,3 @@
-import {refreshTelegramIdentity} from "./telegram-identity";
 import { supabaseConfig, supabaseRequest } from "./supabase";
 export { supabaseConfig, supabaseRequest } from "./supabase";
 import { createHmac, timingSafeEqual } from "node:crypto";
@@ -70,93 +69,77 @@ export async function sendTelegramPost(telegramId:number, message:string, listin
   return sendTelegramMessage(telegramId,message,[[{text:"Открыть объявление в Telegram",url:miniAppWebUrl("ad",listingId)}]]);
 }
 
-async function loadVerifiedSession(initData: string, options: { allowBanned?: boolean } = {}) {
-  let user = verifyTelegramInitData(initData);
-  const id = String(user.id);
-  let role = id === "998579758" ? "Владелец" : "Участник";
-  let shop: any = null;
-  let ban: any = null;
+const OWNER_ID = 998579758;
+const sessionProfileColumns = "telegram_id,username,first_name,last_name,photo_url,miniapp_started_at,verified,profile_description,profile_cover_url,profile_background_url,profile_text_color,profile_theme_key,profile_personal_background_url,profile_updated_at";
 
-  const existingUserRows = await supabaseRequest(`marketplace_users?telegram_id=eq.${id}&select=miniapp_started_at,photo_url&limit=1`) as any[];
-  user=await refreshTelegramIdentity({...user,...(existingUserRows?.length?{photo_url:existingUserRows[0].photo_url||undefined}:{})});
-  const miniappStartedAt = existingUserRows?.[0]?.miniapp_started_at || new Date().toISOString();
-  await supabaseRequest("marketplace_users?on_conflict=telegram_id", {
-    method: "POST",
-    headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
-    body: JSON.stringify({
-      telegram_id: user.id,
-      username: user.username ?? null,
-      first_name: user.first_name ?? null,
-      last_name: user.last_name ?? null,
-      photo_url: user.photo_url ?? null,
-      miniapp_started_at: miniappStartedAt,
-      updated_at: new Date().toISOString(),
-    }),
-  });
-
-  // After the user upsert, these lookups are independent. Run them concurrently
-  // to avoid adding a round-trip for every table on each authenticated API call.
-  const loadCount = async (viewQuery: string, fallbackQuery: string) => {
-    try {
-      const rows = await supabaseRequest(viewQuery) as any[];
-      return Number(rows?.[0]?.subscriber_count ?? rows?.[0]?.view_count ?? 0) || 0;
-    } catch {
-      const rows = await supabaseRequest(fallbackQuery).catch(() => []) as any[];
-      return Array.isArray(rows) ? rows.length : 0;
-    }
-  };
-  const [roles, shops, bans, profileRows, profileSubscriberCount, deletedShopSubscriptions, notifications, shopSubscriptionRows] = await Promise.all([
-    user.id === 998579758
-      ? Promise.resolve([] as Array<{ role: string }>)
-      : supabaseRequest(`marketplace_staff_roles?telegram_id=eq.${id}&select=role&limit=1`) as Promise<Array<{ role: string }>>,
+async function loadVerifiedSession(initData: string) {
+  const signed = verifyTelegramInitData(initData);
+  const id = signed.id;
+  const [users, roles, shops, bans] = await Promise.all([
+    supabaseRequest(`marketplace_users?telegram_id=eq.${id}&select=${sessionProfileColumns}&limit=1`) as Promise<any[]>,
+    id === OWNER_ID ? Promise.resolve([]) : supabaseRequest(`marketplace_staff_roles?telegram_id=eq.${id}&select=role&limit=1`) as Promise<Array<{role:string}>>,
     supabaseRequest(`marketplace_shops?owner_telegram_id=eq.${id}&select=id,name,description,logo_url,cover_url,created_at,owner_telegram_id,hidden,theme_key,listing_theme_key,logo_text_color,background_url&limit=1`) as Promise<any[]>,
     supabaseRequest(`marketplace_bans?telegram_id=eq.${id}&active=eq.true&select=id,reason,permanent,expires_at,created_at&order=created_at.desc&limit=5`) as Promise<any[]>,
-    supabaseRequest(`marketplace_users?telegram_id=eq.${id}&select=verified,verified_full_name,verified_nickname,profile_description,profile_cover_url,profile_background_url,profile_text_color,profile_theme_key,profile_personal_background_url,profile_updated_at&limit=1`) as Promise<any[]>,
-    loadCount(`marketplace_profile_subscription_counts?target_telegram_id=eq.${id}&select=subscriber_count&limit=1`, `marketplace_profile_subscriptions?target_telegram_id=eq.${id}&select=subscriber_telegram_id&limit=10000`),
-    supabaseRequest(`marketplace_deleted_shop_subscriptions?telegram_id=eq.${id}&select=shop_id,shop_name,deleted_at&order=deleted_at.desc&limit=1000`).catch(() => []) as Promise<any[]>,
-    supabaseRequest(`marketplace_notifications?telegram_id=eq.${id}&read=eq.false&select=id,title,message,created_at&order=created_at.desc&limit=50`).catch(() => []) as Promise<any[]>,
-    supabaseRequest(`marketplace_shop_subscriptions?telegram_id=eq.${id}&select=shop_id`).catch(() => []) as Promise<any[]>,
   ]);
-  if (user.id !== 998579758 && roles?.[0]?.role) role = roles[0].role;
-  shop = shops?.[0] ?? null;
-  if (user.id !== 998579758 && role === "Участник" && shop) role = "Магазин";
-
-  const now = Date.now();
-  ban = bans?.find((item) => item.permanent || (item.expires_at && new Date(item.expires_at).getTime() > now)) ?? null;
-  if (ban && !options.allowBanned && user.id !== 998579758) throw new Error("Account is banned");
-  if (shop?.id) {
-    shop.subscriber_count = await loadCount(
-      `marketplace_shop_subscription_counts?shop_id=eq.${encodeURIComponent(String(shop.id))}&select=subscriber_count&limit=1`,
-      `marketplace_shop_subscriptions?shop_id=eq.${encodeURIComponent(String(shop.id))}&select=telegram_id&limit=10000`
-    );
+  const profile = users?.[0];
+  const shop = shops?.[0] ?? null;
+  const ban = bans?.find(item=>item.permanent||(item.expires_at&&new Date(item.expires_at).getTime()>Date.now())) ?? null;
+  const storedRole = roles?.[0]?.role || "Участник";
+  const role = id === OWNER_ID ? "Владелец" : storedRole === "Участник" && shop ? "Магазин" : storedRole;
+  const user: TelegramUser = profile ? {
+    id, username:profile.username||signed.username, first_name:profile.first_name||signed.first_name,
+    last_name:profile.last_name||undefined, photo_url:profile.photo_url||undefined
+  } : {...signed, photo_url:undefined};
+  // Only create/complete registration once. A regular read does not write to PostgreSQL.
+  if (!profile?.miniapp_started_at && (!ban || id === OWNER_ID)) {
+    const now=new Date().toISOString();
+    if(profile){
+      await supabaseRequest(`marketplace_users?telegram_id=eq.${id}&miniapp_started_at=is.null`,{
+        method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({miniapp_started_at:now,updated_at:now})
+      });
+    }else{
+      const inserted=await supabaseRequest("marketplace_users?on_conflict=telegram_id",{
+        method:"POST",headers:{Prefer:"resolution=ignore-duplicates,return=representation"},
+        body:JSON.stringify({telegram_id:id,username:user.username??null,first_name:user.first_name??null,last_name:user.last_name??null,miniapp_started_at:now,updated_at:now})
+      }) as any[];
+      // A bot start/new browser can create the same account concurrently. Preserve its data.
+      if(!inserted?.length)await supabaseRequest(`marketplace_users?telegram_id=eq.${id}&miniapp_started_at=is.null`,{
+        method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({miniapp_started_at:now,updated_at:now})
+      });
+    }
   }
-
   return {
-    user, role, isOwner: user.id === 998579758, shop, ban,
-    verified: user.id===998579758 || !!profileRows?.[0]?.verified,
-    profileDescription: profileRows?.[0]?.profile_description || "",
-    profileSettings: {
-      personalBackgroundUrl: profileRows?.[0]?.profile_personal_background_url || "",
-      updatedAt:profileRows?.[0]?.profile_updated_at,
-      coverUrl: profileRows?.[0]?.profile_cover_url || "",
-      backgroundUrl: profileRows?.[0]?.profile_background_url || "",
-      textColor: profileRows?.[0]?.profile_text_color || "#ffffff",
-      themeKey: profileRows?.[0]?.profile_theme_key || "banner-purple",
+    user, role, isOwner:id===OWNER_ID, shop, ban,
+    verified:id===OWNER_ID||!!profile?.verified,
+    profileDescription:profile?.profile_description||"",
+    profileSettings:{
+      personalBackgroundUrl:profile?.profile_personal_background_url||"",
+      updatedAt:profile?.profile_updated_at,
+      coverUrl:profile?.profile_cover_url||"",
+      backgroundUrl:profile?.profile_background_url||"",
+      textColor:profile?.profile_text_color||"#ffffff",
+      themeKey:profile?.profile_theme_key||"banner-purple",
     },
-    profileSubscriberCount: profileSubscriberCount || 0,
-    deletedShopSubscriptions: deletedShopSubscriptions || [],
-    notifications: notifications || [],
-    shopSubscriptions: (shopSubscriptionRows || []).map((row:any)=>String(row.shop_id))
   };
 }
 
-// Coalesce the parallel bootstrap calls; role and ban changes are visible within three seconds.
+// One shared authorization snapshot for concurrent requests; banned access is checked per caller.
 const sessions=new Map<string,{until:number;value:Promise<Awaited<ReturnType<typeof loadVerifiedSession>>>}>();
-export function getVerifiedSession(initData:string,options:{allowBanned?:boolean}={}){
- const key=String(!!options.allowBanned)+":"+initData,now=Date.now();const found=sessions.get(key);
- if(found&&found.until>now)return found.value;
- if(sessions.size>200)sessions.clear();
- const value=loadVerifiedSession(initData,options).catch(error=>{sessions.delete(key);throw error;});sessions.set(key,{until:now+3000,value});return value;
+function sharedSession(initData:string){
+  const now=Date.now(),found=sessions.get(initData);
+  if(found&&found.until>now)return found.value;
+  if(sessions.size>=200)sessions.clear();
+  const value=loadVerifiedSession(initData).catch(error=>{
+    if(sessions.get(initData)?.value===value)sessions.delete(initData);
+    throw error;
+  });
+  sessions.set(initData,{until:now+3000,value});
+  return value;
+}
+export async function getVerifiedSession(initData:string,options:{allowBanned?:boolean}={}){
+  const session=await sharedSession(initData);
+  if(session.ban&&!session.isOwner&&!options.allowBanned)throw new Error("Account is banned");
+  return session;
 }
 
-export function invalidateVerifiedSession(initData:string){for(const key of Array.from(sessions.keys()))if(key.endsWith(":"+initData))sessions.delete(key);}
+export function invalidateVerifiedSession(initData:string){sessions.delete(initData);}

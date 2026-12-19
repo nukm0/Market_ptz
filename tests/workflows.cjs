@@ -8,11 +8,11 @@ const base = path.resolve(__dirname,'..');
 const links = { APP_URL:'https://market-ptz.vercel.app',BOT_USERNAME:'baraxolka_ptzbot',GROUP_URL:'https://t.me/marketplace_Support_info',miniAppWebUrl:(kind='page',id='home')=>`https://market-ptz.vercel.app/?${kind}=${id}`,telegramMiniAppLink:(kind='page',id='home')=>`https://t.me/baraxolka_ptzbot?startapp=${kind}_${id}`,telegramNotificationLink:value=>value };
 const guideModule={exports:{}};
 vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(base,'lib/bot-guides.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS}}).outputText,{module:guideModule,exports:guideModule.exports});
-function load(file,{role='Владелец',userId=998579758,db=async()=>[],fetch=async()=>new Response(JSON.stringify({ok:true,result:{}})),send=async()=>true,session,env={},cleanup=async()=>({processed:0,deleted:0})}={}){
+function load(file,{role='Владелец',userId=998579758,db=async()=>[],fetch=async()=>new Response(JSON.stringify({ok:true,result:{}})),send=async()=>true,sendPost=async()=>true,identity=async()=>undefined,defer=()=>{},session,env={},cleanup=async()=>({processed:0,deleted:0})}={}){
  const code=ts.transpileModule(fs.readFileSync(path.join(base,file),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
  const module={exports:{}};
- const auth={invalidateVerifiedSession:()=>{},getVerifiedSession:async()=>session||{user:{id:userId,username:'test_moderator',first_name:'Test'},role,isOwner:userId===998579758,shop:null},supabaseRequest:db,publicStorageUrl:path=>(env.LOCAL_STORAGE_PUBLIC_BASE||"https://fixture.supabase.co/storage/v1/object/public")+"/"+path.split("/").map(encodeURIComponent).join("/"),supabaseConfig:()=>({url:"https://fixture.supabase.co",key:"fixture"}),sendTelegramMessage:send,sendTelegramPost:async()=>true};
- vm.runInNewContext(code,{exports:module.exports,module,require:name=>name==='next/server'?{NextResponse:{json:(data,init={})=>new Response(JSON.stringify(data),{status:init.status||200,headers:init.headers})}}:name.includes('listing-photo-cleanup')?{cleanupDeletedListingPhotos:cleanup}:name.includes('telegram-links')?links:name.includes('bot-guides')?guideModule.exports:name.includes('telegram-identity')?{refreshTelegramIdentity:async user=>user}:name.includes('bot-publishing')?{handleBotPublishing:async()=>false}:auth,URL,URLSearchParams,Response,Buffer,AbortSignal,fetch,console,process:{env:{TELEGRAM_BOT_TOKEN:'test-fixture',TELEGRAM_WEBHOOK_SECRET:'test-secret',...env}}});
+ const auth={invalidateVerifiedSession:()=>{},getVerifiedSession:async()=>session||{user:{id:userId,username:'test_moderator',first_name:'Test'},role,isOwner:userId===998579758,shop:null},supabaseRequest:db,publicStorageUrl:path=>(env.LOCAL_STORAGE_PUBLIC_BASE||"https://fixture.supabase.co/storage/v1/object/public")+"/"+path.split("/").map(encodeURIComponent).join("/"),supabaseConfig:()=>({url:"https://fixture.supabase.co",key:"fixture"}),sendTelegramMessage:send,sendTelegramPost:sendPost};
+ vm.runInNewContext(code,{exports:module.exports,module,require:name=>name==='@vercel/functions'?{waitUntil:defer}:name==='node:crypto'?require(name):name==='next/server'?{NextResponse:{json:(data,init={})=>new Response(JSON.stringify(data),{status:init.status||200,headers:init.headers})}}:name.includes('listing-photo-cleanup')?{cleanupDeletedListingPhotos:cleanup}:name.includes('telegram-links')?links:name.includes('bot-guides')?guideModule.exports:name.includes('telegram-identity')?{refreshTelegramIdentity:async user=>user,syncTelegramIdentity:identity}:name.includes('bot-publishing')?{handleBotPublishing:async()=>false}:auth,URL,URLSearchParams,Response,Buffer,AbortSignal,fetch,console,process:{env:{TELEGRAM_BOT_TOKEN:'test-fixture',TELEGRAM_WEBHOOK_SECRET:'test-secret',...env}}});
  return module.exports;
 }
 const post=(body)=>({json:async()=>body,headers:{get:()=> 'test-secret'}});
@@ -302,4 +302,59 @@ test('cleanup resolves public Vercel image URLs to local listing file paths',()=
  const api=load('lib/listing-photo-cleanup.ts',{env:{LOCAL_STORAGE_PUBLIC_BASE:'https://market.example/api/local-media'}});
  assert.equal(api.listingPhotoPath('https://market.example/api/local-media/marketplace-media/listings/a.jpg','https://local.example'),'listings/a.jpg');
  assert.equal(api.listingPhotoPath('https://market.example/api/local-media/marketplace-media/profile-cover/a.jpg','https://local.example'),null);
+});
+
+const webPublishFixture={initData:'fixture',listingId:'1765760400000',publishRequestId:'2406882e-0da2-4d6d-b659-cadba5bb974d',title:'Fixture listing',category:'Техника',description:'Fixture',price:123,photoUrls:['https://example.com/listing.jpg'],listingType:'Продажа',listingGroup:'частное'};
+test('parallel retries create one listing and one notification per subscriber',async()=>{
+ let saved,deliveries=0,notificationWrites=0;const background=[];
+ const api=load('app/api/marketplace/publish/route.ts',{defer:promise=>background.push(promise),sendPost:async()=>{deliveries++},db:async(path,init)=>{
+   if(path.startsWith('marketplace_listings?on_conflict')){
+     assert.ok(path.includes('seller_telegram_id,publish_request_id'));
+     assert.ok(init.headers.Prefer.includes('ignore-duplicates'));
+     if(saved)return [];
+     const row=JSON.parse(init.body);assert.equal(row.publish_request_id,webPublishFixture.publishRequestId);
+     saved=row;return [{listing_id:row.listing_id}];
+   }
+   if(path.startsWith('marketplace_listings?'))return [{listing_id:saved.listing_id}];
+   if(path.startsWith('marketplace_profile_subscriptions?'))return [{subscriber_telegram_id:12345},{subscriber_telegram_id:12345}];
+   if(path==='marketplace_notifications'){notificationWrites+=JSON.parse(init.body).length;return [];}
+   throw new Error('Unexpected request');
+ }});
+ const [first,retry]=await Promise.all([
+   api.POST(post(webPublishFixture)),
+   api.POST(post({...webPublishFixture,listingId:'1765760400100',title:'Edited retry'}))
+ ]);
+ const a=await first.json(),b=await retry.json();assert.equal(a.listingId,webPublishFixture.listingId);assert.equal(b.listingId,a.listingId);
+ assert.equal(a.replayed,false);assert.equal(b.replayed,true);assert.equal(saved.title,webPublishFixture.title);
+ await Promise.all(background);assert.equal(deliveries,1);assert.equal(notificationWrites,1);
+});
+test('publish response does not wait for Telegram delivery, and legacy payloads do not publish',async()=>{
+ let release,called=0;const blocked=new Promise(resolve=>release=resolve),background=[];
+ const api=load('app/api/marketplace/publish/route.ts',{defer:promise=>background.push(promise),db:async path=>{
+   called++;if(path.startsWith('marketplace_listings?'))return [{listing_id:webPublishFixture.listingId}];
+   if(path.startsWith('marketplace_profile_subscriptions?')){await blocked;return [];}throw new Error('Unexpected request');
+ }});
+ try{
+   assert.equal((await api.POST(post({...webPublishFixture,publishRequestId:''}))).status,400);
+   assert.equal((await api.POST(post({...webPublishFixture,listingGroup:'оба'}))).status,400);
+   assert.equal(called,0);
+   const response=await api.POST(post(webPublishFixture));assert.equal(response.status,200);assert.equal(background.length,1);
+ }finally{release();await Promise.all(background);}
+});
+test('existing accounts share authorization reads but bans still restrict modifying requests',async()=>{
+ const crypto=require('node:crypto'),now=String(Math.floor(Date.now()/1000));
+ const params=new URLSearchParams({auth_date:now,user:JSON.stringify({id:12345,first_name:'Fixture'})});
+ const signKey=crypto.createHmac('sha256','WebAppData').update('test-fixture').digest();
+ const check=Array.from(params.entries()).map(([key,value])=>key+'='+value).join('\n');
+ params.set('hash',crypto.createHmac('sha256',signKey).update(check).digest('hex'));
+ let count=0;
+ const api=load('lib/telegram-auth.ts',{db:async(path,init)=>{
+   assert.equal(init?.method,undefined);count++;
+   if(path.startsWith('marketplace_users?'))return [{telegram_id:12345,miniapp_started_at:'2026-12-01T00:00:00Z',photo_url:'https://example.com/avatar.jpg'}];
+   if(path.startsWith('marketplace_bans?'))return [{permanent:true}];return [];
+ }});
+ const signed=params.toString();
+ const [banned,normal]=await Promise.allSettled([api.getVerifiedSession(signed,{allowBanned:true}),api.getVerifiedSession(signed)]);
+ assert.equal(banned.status,'fulfilled');assert.equal(banned.value.user.photo_url,'https://example.com/avatar.jpg');
+ assert.equal(normal.status,'rejected');assert.match(normal.reason.message,/banned/);assert.equal(count,4);
 });

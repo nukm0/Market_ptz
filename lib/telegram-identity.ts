@@ -1,5 +1,4 @@
-import {publicStorageUrl} from "./supabase";
-import {supabaseConfig} from "./supabase";
+import {publicStorageUrl,supabaseConfig,supabaseRequest} from "./supabase";
 export type TelegramIdentity={id:number;username?:string;first_name?:string;last_name?:string;photo_url?:string};
 const cache=new Map<number,{until:number;promise:Promise<TelegramIdentity>}>();
 export function refreshTelegramIdentity(user:TelegramIdentity):Promise<TelegramIdentity>{
@@ -28,4 +27,20 @@ async function refresh(user:TelegramIdentity){
   if(uploaded.ok)next.photo_url=publicStorageUrl("marketplace-media/"+path);
  }catch{/* Keep the last valid avatar if Telegram or Storage is temporarily unavailable. */}
  return next;
+}
+
+const storedRefreshes=new Map<number,{until:number;promise:Promise<void>}>();
+export function syncTelegramIdentity(user:TelegramIdentity):Promise<void>{
+  const now=Date.now(),current=storedRefreshes.get(user.id);
+  if(current&&current.until>now)return current.promise;
+  if(storedRefreshes.size>=500)storedRefreshes.clear();
+  const promise=refreshTelegramIdentity(user).then(async fresh=>{
+    const fields=["username","first_name","last_name","photo_url"] as const;
+    const patch=Object.fromEntries(fields.filter(field=>(user[field]||null)!==(fresh[field]||null)).map(field=>[field,fresh[field]||null]));
+    if(Object.keys(patch).length)await supabaseRequest(`marketplace_users?telegram_id=eq.${user.id}`,{
+      method:"PATCH",headers:{Prefer:"return=minimal"},body:JSON.stringify({...patch,updated_at:new Date().toISOString()})
+    });
+  });
+  storedRefreshes.set(user.id,{until:now+300000,promise});
+  return promise;
 }
